@@ -321,6 +321,7 @@ pub(crate) fn scan_epic_applications(config: &EpicApplicationScannerConfig) -> R
 			launch_timeout_secs: config.launch_timeout_secs,
 			env: config.env.clone(),
 			steam_integration: false,
+			desktop: false,
 		});
 	}
 

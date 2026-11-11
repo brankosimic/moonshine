@@ -53,6 +53,10 @@ pub struct ApplicationConfig {
 	#[serde(default = "default_launch_timeout")]
 	pub launch_timeout_secs: u64,
 
+	/// Whether this is a desktop (screen capture) session.
+	#[serde(default)]
+	pub desktop: bool,
+
 	/// Steam integration, equivalent to gamescope's `-e`: Steam chooses which
 	/// window is shown. Turn it on for Steam itself (Big Picture), so its
 	/// overlay and focus contract work; leave it off (the default) for anything
@@ -92,6 +96,7 @@ impl Default for ApplicationConfig {
 			stdout: None,
 			stderr: None,
 			launch_timeout_secs: default_launch_timeout(),
+			desktop: false,
 			steam_integration: false,
 			env: BTreeMap::new(),
 			profile: None,
