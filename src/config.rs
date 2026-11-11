@@ -38,6 +38,9 @@ pub struct Config {
 	#[serde(skip_serializing_if = "Vec::is_empty", default)]
 	pub application_scanners: Vec<ApplicationScannerConfig>,
 
+	#[serde(default, skip_serializing_if = "Vec::is_empty")]
+	pub pre_command: Vec<Vec<String>>,
+
 	/// Configuration for the compositor.
 	pub compositor: CompositorConfig,
 
@@ -245,6 +248,7 @@ impl Default for Config {
 				env: Default::default(),
 				profile: None,
 			})],
+			pre_command: Vec::new(),
 			compositor: CompositorConfig::default(),
 			inhibit_sleep: true,
 			stats: StatsConfig::default(),

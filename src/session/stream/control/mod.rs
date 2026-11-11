@@ -14,10 +14,7 @@ pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::crypto::{decrypt, encrypt};
 use crate::session::SessionContext;
 use crate::session::SessionKeysReceiver;
-use crate::session::compositor::{
-	frame::{HdrMetadata, HdrModeState},
-	input::CompositorInput,
-};
+use crate::session::compositor::frame::{HdrMetadata, HdrModeState};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::video::VideoStreamHandle;
@@ -314,12 +311,12 @@ impl ControlStream {
 	pub fn new(
 		config: ControlStreamConfig,
 		address: String,
-		compositor_input: CompositorInput,
+		input_sink: input::ControlInputSink,
 		device_tag: String,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 	) -> Result<Self, ()> {
 		let input_handler = Arc::new(InputHandler::new(
-			compositor_input,
+			input_sink,
 			stop_session_manager.clone(),
 			config.gamepad.clone(),
 			device_tag,
