@@ -741,6 +741,7 @@ async fn run_benchmark(
 		hdr: args.hdr,
 		gamepads: 0,
 		extensions: Default::default(),
+		desktop: false,
 	};
 
 	tracing::info!("Initializing session...");

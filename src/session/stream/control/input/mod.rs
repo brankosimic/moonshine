@@ -18,6 +18,16 @@ use self::pointer::{Claim, PointerShare};
 use self::remap::{HoldToHome, HoldTransition};
 use self::touch::{Pen, PenToolKind, PointerEventKind, Touch};
 use crate::session::compositor::input::{CompositorInput, scroll};
+use crate::session::desktop::input_event::DesktopInputEvent;
+
+/// Where decoded input events are delivered.
+///
+/// A game forwards them to ferriscope's seat through [`CompositorInput`]; a
+/// desktop forwards them to the XDG portal over an mpsc channel.
+pub(crate) enum ControlInputSink {
+	Game(CompositorInput),
+	Desktop(std::sync::mpsc::Sender<DesktopInputEvent>),
+}
 use crate::session::manager::SessionShutdownReason;
 
 use self::{
@@ -174,6 +184,8 @@ impl InputEvent {
 
 pub(crate) struct InputHandler {
 	compositor: CompositorInput,
+	/// Set for a desktop session: events go to the XDG portal instead of the compositor.
+	desktop_tx: Option<std::sync::mpsc::Sender<DesktopInputEvent>>,
 	gamepad_tx: mpsc::Sender<(InputEvent, mpsc::Sender<FeedbackCommand>)>,
 	/// The inputs the session's device may send ([`Permissions`] bits).
 	permissions: Arc<AtomicU32>,
@@ -238,15 +250,20 @@ const GUEST_NEVER: u32 = Permissions::TOUCH | Permissions::PEN;
 
 impl InputHandler {
 	pub fn new(
-		compositor: CompositorInput,
+		sink: ControlInputSink,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		gamepad_config: GamepadConfig,
 		device_tag: String,
 		permissions: Arc<AtomicU32>,
 		prepared: Vec<crate::extensions::PreparedController>,
 	) -> Result<Self, ()> {
+		let (compositor, desktop_tx) = match sink {
+			ControlInputSink::Game(compositor) => (compositor, None),
+			ControlInputSink::Desktop(tx) => (CompositorInput::new(0, 0), Some(tx)),
+		};
 		Self::start(
 			compositor,
+			desktop_tx,
 			stop_session_manager,
 			gamepad_config,
 			device_tag,
@@ -262,6 +279,7 @@ impl InputHandler {
 	#[allow(clippy::too_many_arguments)]
 	fn start(
 		compositor: CompositorInput,
+		desktop_tx: Option<std::sync::mpsc::Sender<DesktopInputEvent>>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		gamepad_config: GamepadConfig,
 		device_tag: String,
@@ -303,6 +321,7 @@ impl InputHandler {
 
 		Ok(Self {
 			compositor,
+			desktop_tx,
 			gamepad_tx,
 			permissions,
 			gamepad_config,
@@ -329,6 +348,7 @@ impl InputHandler {
 	) -> Result<Self, ()> {
 		Self::start(
 			self.compositor.clone(),
+			None,
 			stop,
 			GamepadConfig {
 				profile_override: gamepad,
@@ -457,7 +477,7 @@ impl InputHandler {
 				..
 			}
 		);
-		if needed == Permissions::MOUSE && !second_screen && !self.claim_pointer() {
+		if needed == Permissions::MOUSE && !second_screen && self.desktop_tx.is_none() && !self.claim_pointer() {
 			tracing::trace!("Dropping pointer input: another client holds the pointer.");
 			return Ok(());
 		}
@@ -465,74 +485,116 @@ impl InputHandler {
 			InputEvent::KeyDown(key) => {
 				if let Some(code) = key.to_linux_keycode() {
 					tracing::trace!("Pressing key: {key:?} (keycode: {code})");
-					self.note_key(code, true);
-					self.compositor.send(SeatEvent::Key { code, pressed: true });
+					if let Some(tx) = &self.desktop_tx {
+						let _ = tx.send(DesktopInputEvent::KeyDown { keycode: code });
+					} else {
+						self.note_key(code, true);
+						self.compositor.send(SeatEvent::Key { code, pressed: true });
+					}
 				}
 			},
 			InputEvent::KeyUp(key) => {
 				if let Some(code) = key.to_linux_keycode() {
 					tracing::trace!("Releasing key: {key:?} (keycode: {code})");
-					self.note_key(code, false);
-					self.compositor.send(SeatEvent::Key { code, pressed: false });
+					if let Some(tx) = &self.desktop_tx {
+						let _ = tx.send(DesktopInputEvent::KeyUp { keycode: code });
+					} else {
+						self.note_key(code, false);
+						self.compositor.send(SeatEvent::Key { code, pressed: false });
+					}
 				}
 			},
 			InputEvent::MouseMoveAbsolute(event) => {
 				tracing::trace!("Absolute mouse movement: {event:?}");
-				let motion = match self.client {
-					Client::Owner => {
-						self.compositor
-							.pointer_motion(event.x, event.y, event.screen_width, event.screen_height)
-					},
-					Client::Guest {
-						stream,
-						second_screen: true,
-						..
-					} => {
-						let (x, y) = second_screen_point(
-							(f64::from(event.x), f64::from(event.y)),
-							(f64::from(event.screen_width), f64::from(event.screen_height)),
+				if let Some(tx) = &self.desktop_tx {
+					let _ = tx.send(DesktopInputEvent::MouseMoveAbsolute {
+						x: event.x,
+						y: event.y,
+						screen_width: event.screen_width,
+						screen_height: event.screen_height,
+					});
+				} else {
+					let motion = match self.client {
+						Client::Owner => {
+							self.compositor
+								.pointer_motion(event.x, event.y, event.screen_width, event.screen_height)
+						},
+						Client::Guest {
 							stream,
-						);
-						SeatEvent::SecondScreenPointerMotion { x, y }
-					},
-					Client::Guest { stream, .. } => {
-						let (x, y) = pointer::guest_point(
-							(f64::from(event.x), f64::from(event.y)),
-							(f64::from(event.screen_width), f64::from(event.screen_height)),
-							stream,
-							self.compositor.size(),
-						);
-						SeatEvent::PointerMotion { x, y }
-					},
-				};
-				self.compositor.send(motion);
+							second_screen: true,
+							..
+						} => {
+							let (x, y) = second_screen_point(
+								(f64::from(event.x), f64::from(event.y)),
+								(f64::from(event.screen_width), f64::from(event.screen_height)),
+								stream,
+							);
+							SeatEvent::SecondScreenPointerMotion { x, y }
+						},
+						Client::Guest { stream, .. } => {
+							let (x, y) = pointer::guest_point(
+								(f64::from(event.x), f64::from(event.y)),
+								(f64::from(event.screen_width), f64::from(event.screen_height)),
+								stream,
+								self.compositor.size(),
+							);
+							SeatEvent::PointerMotion { x, y }
+						},
+					};
+					self.compositor.send(motion);
+				}
 			},
 			InputEvent::MouseMoveRelative(event) => {
 				tracing::trace!("Moving mouse relative: {event:?}");
-				self.compositor.send(SeatEvent::PointerMotionDelta {
-					dx: f64::from(event.x),
-					dy: f64::from(event.y),
-				});
+				if let Some(tx) = &self.desktop_tx {
+					let _ = tx.send(DesktopInputEvent::MouseMoveRelative {
+						dx: event.x,
+						dy: event.y,
+					});
+				} else {
+					self.compositor.send(SeatEvent::PointerMotionDelta {
+						dx: f64::from(event.x),
+						dy: f64::from(event.y),
+					});
+				}
 			},
 			InputEvent::MouseButtonDown(button) => {
 				tracing::trace!("Pressing mouse button: {button:?}");
 				let code: u32 = button.into();
-				self.pointer.button(self.client.id(), code, true);
-				self.compositor.send(SeatEvent::PointerButton { code, pressed: true });
+				if let Some(tx) = &self.desktop_tx {
+					tracing::debug!(button = code, pressed = true, "Desktop mouse button event");
+					let _ = tx.send(DesktopInputEvent::MouseButtonDown { button: code });
+				} else {
+					self.pointer.button(self.client.id(), code, true);
+					self.compositor.send(SeatEvent::PointerButton { code, pressed: true });
+				}
 			},
 			InputEvent::MouseButtonUp(button) => {
 				tracing::trace!("Releasing mouse button: {button:?}");
 				let code: u32 = button.into();
-				self.pointer.button(self.client.id(), code, false);
-				self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
+				if let Some(tx) = &self.desktop_tx {
+					tracing::debug!(button = code, pressed = false, "Desktop mouse button event");
+					let _ = tx.send(DesktopInputEvent::MouseButtonUp { button: code });
+				} else {
+					self.pointer.button(self.client.id(), code, false);
+					self.compositor.send(SeatEvent::PointerButton { code, pressed: false });
+				}
 			},
 			InputEvent::MouseScrollVertical(event) => {
 				tracing::trace!("Scrolling vertically: {event:?}");
-				self.compositor.send(scroll(event.amount, false));
+				if let Some(tx) = &self.desktop_tx {
+					let _ = tx.send(DesktopInputEvent::ScrollVertical { amount: event.amount });
+				} else {
+					self.compositor.send(scroll(event.amount, false));
+				}
 			},
 			InputEvent::MouseScrollHorizontal(event) => {
 				tracing::trace!("Scrolling horizontally: {event:?}");
-				self.compositor.send(scroll(event.amount, true));
+				if let Some(tx) = &self.desktop_tx {
+					let _ = tx.send(DesktopInputEvent::ScrollHorizontal { amount: event.amount });
+				} else {
+					self.compositor.send(scroll(event.amount, true));
+				}
 			},
 			InputEvent::Touch(event)
 				if let Client::Guest {
@@ -572,25 +634,64 @@ impl InputHandler {
 			InputEvent::Touch(event) => {
 				tracing::trace!("Touch input: {event:?}");
 				let slot = event.pointer_id;
-				let (x, y) = self.compositor.touch_point(event.x, event.y);
-				let seat_event = match event.event_kind {
-					PointerEventKind::Down => Some(SeatEvent::TouchDown { slot, x, y }),
-					PointerEventKind::Move => Some(SeatEvent::TouchMotion { slot, x, y }),
-					PointerEventKind::Up | PointerEventKind::Cancel => Some(SeatEvent::TouchUp { slot }),
-					PointerEventKind::CancelAll => Some(SeatEvent::TouchCancel),
-					PointerEventKind::Hover | PointerEventKind::ButtonOnly | PointerEventKind::HoverLeave => None,
-				};
-				if let Some(seat_event) = seat_event {
-					self.compositor.send_touch(seat_event);
+				if let Some(tx) = &self.desktop_tx {
+					let desktop_event = match event.event_kind {
+						PointerEventKind::Down => Some(DesktopInputEvent::TouchDown {
+							slot,
+							x: event.x,
+							y: event.y,
+						}),
+						PointerEventKind::Move => Some(DesktopInputEvent::TouchMove {
+							slot,
+							x: event.x,
+							y: event.y,
+						}),
+						PointerEventKind::Up | PointerEventKind::Cancel => {
+							Some(DesktopInputEvent::TouchUp { slot })
+						},
+						PointerEventKind::CancelAll => Some(DesktopInputEvent::TouchCancelAll),
+						PointerEventKind::Hover | PointerEventKind::ButtonOnly | PointerEventKind::HoverLeave => None,
+					};
+					if let Some(de) = desktop_event {
+						let _ = tx.send(de);
+					}
+				} else {
+					let (x, y) = self.compositor.touch_point(event.x, event.y);
+					let seat_event = match event.event_kind {
+						PointerEventKind::Down => Some(SeatEvent::TouchDown { slot, x, y }),
+						PointerEventKind::Move => Some(SeatEvent::TouchMotion { slot, x, y }),
+						PointerEventKind::Up | PointerEventKind::Cancel => Some(SeatEvent::TouchUp { slot }),
+						PointerEventKind::CancelAll => Some(SeatEvent::TouchCancel),
+						PointerEventKind::Hover | PointerEventKind::ButtonOnly | PointerEventKind::HoverLeave => None,
+					};
+					if let Some(seat_event) = seat_event {
+						self.compositor.send_touch(seat_event);
+					}
 				}
 			},
 			InputEvent::Pen(event) => {
 				tracing::trace!("Pen input: {event:?}");
-				self.compositor.send(pen_event(&self.compositor, &event));
+				if let Some(tx) = &self.desktop_tx {
+					let down = matches!(event.event_kind, PointerEventKind::Down | PointerEventKind::Move);
+					let _ = tx.send(DesktopInputEvent::Pen {
+						x: event.x,
+						y: event.y,
+						pressure: event.pressure_or_distance,
+						tilt_x: 0.0,
+						tilt_y: 0.0,
+						down,
+					});
+				} else {
+					self.compositor.send(pen_event(&self.compositor, &event));
+				}
 			},
 			InputEvent::Utf8Text(text) => {
 				tracing::trace!("Typing clipboard text.");
-				self.compositor.send(SeatEvent::Text(text));
+				if let Some(tx) = &self.desktop_tx {
+					let _ = tx.send(DesktopInputEvent::TypeText { text });
+				} else {
+					self.compositor.send(SeatEvent::Text(text));
+				}
 			},
 			// Gamepad events: forward to gamepad handler thread. A guest's wait for no one: its
 			// events are dropped while its handler is busy (making a pad takes a moment), so the
@@ -1245,6 +1346,54 @@ mod tests {
 			InputEvent::from_bytes(&payload),
 			Ok(InputEvent::Utf8Text(text)) if text == "hey"
 		));
+	}
+
+	#[test]
+	fn rejects_empty_utf8_text_event() {
+		let payload = [0x17, 0x00, 0x00, 0x00];
+		assert!(InputEvent::from_bytes(&payload).is_err());
+	}
+
+	fn mouse_button_control_message(magic: u32, button: u8) -> Vec<u8> {
+		let mut input = Vec::new();
+		input.extend_from_slice(&8u32.to_be_bytes());
+		input.extend_from_slice(&magic.to_le_bytes());
+		input.push(button);
+		input.extend_from_slice(&[0u8; 3]);
+
+		let mut message = Vec::new();
+		message.extend_from_slice(&0x0206u16.to_le_bytes());
+		message.extend_from_slice(&(input.len() as u16).to_le_bytes());
+		message.extend_from_slice(&input);
+		message
+	}
+
+	#[test]
+	fn parses_mouse_button_press_and_release() {
+		for (magic, expected) in [(0x08u32, "down"), (0x09u32, "up")] {
+			let message = mouse_button_control_message(magic, 0x01);
+			let control = super::super::ControlMessage::from_bytes(&message).expect("control message should parse");
+			let super::super::ControlMessage::InputData(payload) = control else {
+				panic!("expected input data, got {control:?}");
+			};
+			match (expected, InputEvent::from_bytes(payload)) {
+				("down", Ok(InputEvent::MouseButtonDown(button))) => {
+					assert_eq!(button, super::MouseButton::Left);
+				},
+				("up", Ok(InputEvent::MouseButtonUp(button))) => {
+					assert_eq!(button, super::MouseButton::Left);
+				},
+				(other, result) => panic!("unexpected result for {other}: {result:?}"),
+			}
+		}
+	}
+
+	#[test]
+	fn mouse_buttons_map_to_linux_evdev_codes() {
+		use super::MouseButton;
+		assert_eq!(u32::from(MouseButton::Left), 0x110);
+		assert_eq!(u32::from(MouseButton::Right), 0x111);
+		assert_eq!(u32::from(MouseButton::Middle), 0x112);
 	}
 
 	fn pen(event_kind: super::PointerEventKind, tool_kind: super::PenToolKind) -> super::Pen {

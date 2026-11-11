@@ -8,6 +8,7 @@ use async_shutdown::ShutdownManager;
 
 use super::manager::{SessionPhase, SessionShutdownReason, StreamMove};
 use super::{ActiveSession, InitializedSession, LaunchedSession, SessionContext, SessionKeysSender};
+use super::desktop_session;
 use crate::session::stream::audio::AudioStreamContext;
 use crate::session::stream::video::VideoStreamContext;
 
@@ -15,14 +16,24 @@ use crate::session::stream::video::VideoStreamContext;
 pub(super) enum SessionState {
 	/// Session initialized; compositor and app not yet started.
 	Initialized(Box<InitializedSession>),
+	/// Desktop initialized; desktop capture portal not yet started.
+	DesktopInitialized(Box<desktop_session::DesktopInitializedSession>),
 	/// Compositor and app launched; waiting for RTSP ANNOUNCE and PLAY.
 	Launched {
 		session: Box<LaunchedSession>,
 		/// What the client asked for in its ANNOUNCE, for PLAY.
 		announced: Option<Box<(VideoStreamContext, AudioStreamContext)>>,
 	},
+	/// Desktop capture launched; waiting for RTSP ANNOUNCE and PLAY.
+	DesktopLaunched {
+		session: Box<desktop_session::DesktopLaunchedSession>,
+		/// What the client asked for in its ANNOUNCE, for PLAY.
+		announced: Option<Box<(VideoStreamContext, AudioStreamContext)>>,
+	},
 	/// Streams active.
 	Active(Box<ActiveSession>),
+	/// Desktop capture streams active.
+	DesktopActive(Box<desktop_session::DesktopActiveSession>),
 	/// On its way to the next state: the call that starts it holds the session's parts.
 	Changing,
 }
@@ -52,17 +63,22 @@ impl CurrentSession {
 	pub fn context(&self) -> Option<&SessionContext> {
 		match &self.state {
 			SessionState::Initialized(session) => Some(session.context()),
+			SessionState::DesktopInitialized(session) => Some(session.context()),
 			SessionState::Launched { session, .. } => Some(session.context()),
+			SessionState::DesktopLaunched { session, .. } => Some(session.context()),
 			SessionState::Active(active) => Some(active.context()),
+			SessionState::DesktopActive(active) => Some(active.context()),
 			SessionState::Changing => None,
 		}
 	}
 
 	pub fn phase(&self) -> SessionPhase {
 		match &self.state {
-			SessionState::Initialized(_) => SessionPhase::Initialized,
-			SessionState::Launched { .. } | SessionState::Changing => SessionPhase::Launched,
-			SessionState::Active(_) => SessionPhase::Active,
+			SessionState::Initialized(_) | SessionState::DesktopInitialized(_) => SessionPhase::Initialized,
+			SessionState::Launched { .. }
+			| SessionState::DesktopLaunched { .. }
+			| SessionState::Changing => SessionPhase::Launched,
+			SessionState::Active(_) | SessionState::DesktopActive(_) => SessionPhase::Active,
 		}
 	}
 

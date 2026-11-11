@@ -21,10 +21,7 @@ pub(crate) use self::{feedback::FeedbackCommand, input::InputHandler};
 use crate::session::SessionContext;
 use crate::session::SessionKeyData;
 use crate::session::SessionKeysReceiver;
-use crate::session::compositor::{
-	frame::{HdrMetadata, HdrModeState},
-	input::CompositorInput,
-};
+use crate::session::compositor::frame::{HdrMetadata, HdrModeState};
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartSignal;
 use crate::session::stream::cipher::Aead;
@@ -455,14 +452,14 @@ impl ControlStream {
 	pub fn new(
 		config: ControlStreamConfig,
 		address: String,
-		compositor_input: CompositorInput,
+		input_sink: input::ControlInputSink,
 		device_tag: String,
 		input_permissions: Arc<std::sync::atomic::AtomicU32>,
 		stop_session_manager: ShutdownManager<SessionShutdownReason>,
 		prepared_controllers: Vec<crate::extensions::PreparedController>,
 	) -> Result<Self, ()> {
 		let input_handler = Arc::new(InputHandler::new(
-			compositor_input,
+			input_sink,
 			stop_session_manager.clone(),
 			config.gamepad.clone(),
 			device_tag,
@@ -517,7 +514,7 @@ impl ControlStream {
 		keepalive: KeepAlive,
 		kick: Arc<AtomicBool>,
 		guest_links: GuestLinks,
-		quick_suspend: Arc<crate::session::quick_suspend::QuickSuspend>,
+		quick_suspend: Option<Arc<crate::session::quick_suspend::QuickSuspend>>,
 		dvr: Option<Arc<crate::dvr::Dvr>>,
 	) {
 		let Self {
@@ -527,7 +524,7 @@ impl ControlStream {
 			commands,
 			quick_suspend: quick_suspend_on,
 		} = self;
-		let quick_suspend = quick_suspend_on.then_some(quick_suspend);
+		let quick_suspend = quick_suspend_on.then_some(quick_suspend).flatten();
 
 		tokio::spawn(async move {
 			run_control_loop(

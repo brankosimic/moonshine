@@ -2266,6 +2266,7 @@ mod tests {
 				hdr: false,
 				gamepads: 0,
 				extensions: Default::default(),
+				desktop: false,
 			},
 			client: client.map(str::to_string),
 			started: UNIX_EPOCH + Duration::from_secs(1000),

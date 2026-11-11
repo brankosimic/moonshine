@@ -15,6 +15,7 @@ use crate::config::Config;
 use crate::gpu::GpuContext;
 use crate::sandbox::SandboxConfig;
 use crate::session::browser::{BrowserStream, BrowserStreamRequest};
+use crate::session::desktop_session;
 use crate::session::compositor::CompositorConfig;
 use crate::session::guest_list::{self, Admission, Answer, GuestList, ListError, refusal};
 use crate::session::stream::audio::{AudioStreamConfig, AudioStreamContext};
@@ -169,6 +170,8 @@ pub enum SessionShutdownReason {
 	GuestLeft,
 	/// The owner removed a guest, or its time ended; this ends only the guest's streams.
 	GuestRemoved,
+	/// Desktop capture stream stopped unexpectedly.
+	DesktopStreamStopped,
 }
 
 struct SessionManagerInner {
@@ -401,6 +404,14 @@ impl SessionManager {
 					.send_if_modified(|keys| std::mem::replace(&mut keys.ciphers, ciphers) != ciphers);
 				Ok(())
 			},
+			SessionState::DesktopLaunched { announced, .. } => {
+				tracing::debug!("Desktop stream contexts received via RTSP ANNOUNCE.");
+				*announced = Some(Box::new((video, audio)));
+				current
+					.keys_tx
+					.send_if_modified(|keys| std::mem::replace(&mut keys.ciphers, ciphers) != ciphers);
+				Ok(())
+			},
 			SessionState::Active(active) => {
 				if active.guest_handshake().is_none()
 					&& let Some(dvr) = &inner.dvr
@@ -415,7 +426,11 @@ impl SessionManager {
 				}
 				active.announce(video, audio, ciphers)
 			},
-			SessionState::Initialized(_) | SessionState::Changing => {
+			SessionState::DesktopActive(_) => {
+				tracing::info!("Resuming active desktop session: accepting RTSP ANNOUNCE from reconnecting client.");
+				Ok(())
+			},
+			SessionState::Initialized(_) | SessionState::DesktopInitialized(_) | SessionState::Changing => {
 				tracing::warn!("SetStreamContext rejected: session not yet launched");
 				Err(())
 			},
@@ -528,18 +543,34 @@ impl SessionManager {
 		let stop = ShutdownManager::new();
 		// Until a device is known (the browser, or a launch without a certificate), any input.
 		let input_permissions = Arc::new(AtomicU32::new(Permissions::SESSION));
-		let session = InitializedSession::new(
-			guard.settings.clone(),
-			guard.address.clone(),
-			context,
-			guard.session_name.clone(),
-			guard.gpu.clone(),
-			stop.clone(),
-			guard.stats_tx.clone(),
-			input_permissions.clone(),
-		)
-		.await;
-		let Ok(session) = session else {
+		let desktop = context.desktop;
+		let state = if desktop {
+			desktop_session::DesktopInitializedSession::new(
+				context,
+				guard.address.clone(),
+				&guard.session_name,
+				guard.gpu.clone(),
+				stop.clone(),
+				guard.stats_tx.clone(),
+				&guard.settings,
+			)
+			.await
+			.map(|session| SessionState::DesktopInitialized(Box::new(session)))
+		} else {
+			InitializedSession::new(
+				guard.settings.clone(),
+				guard.address.clone(),
+				context,
+				guard.session_name.clone(),
+				guard.gpu.clone(),
+				stop.clone(),
+				guard.stats_tx.clone(),
+				input_permissions.clone(),
+			)
+			.await
+			.map(|session| SessionState::Initialized(Box::new(session)))
+		};
+		let Ok(state) = state else {
 			// The parts that did start stop.
 			let _ = stop.trigger_shutdown(SessionShutdownReason::ManagerShutdown);
 			return Err(());
@@ -548,7 +579,7 @@ impl SessionManager {
 		let number = guard.sessions;
 		guard.session = Some(CurrentSession {
 			number,
-			state: SessionState::Initialized(Box::new(session)),
+			state,
 			watchdog: Some(spawn_session_watchdog(
 				self.inner.clone(),
 				number,
@@ -568,14 +599,23 @@ impl SessionManager {
 
 	/// Launch the session by starting the compositor and application, but don't start streams until RTSP ANNOUNCE is received.
 	pub async fn launch_session(&self) -> Result<(), ()> {
-		let (number, stop, session) = {
+		let (number, stop, launching) = {
 			let mut guard = self.inner.lock().await;
 			let Some(current) = &mut guard.session else {
 				tracing::warn!("LaunchSession rejected: no active session");
 				return Err(());
 			};
 			match std::mem::replace(&mut current.state, SessionState::Changing) {
-				SessionState::Initialized(session) => (current.number, current.stop.clone(), session),
+				SessionState::Initialized(session) => (
+					current.number,
+					current.stop.clone(),
+					desktop_session::LaunchingState::Regular(session),
+				),
+				SessionState::DesktopInitialized(session) => (
+					current.number,
+					current.stop.clone(),
+					desktop_session::LaunchingState::Desktop(session),
+				),
 				state => {
 					current.state = state;
 					tracing::warn!("LaunchSession rejected: session already launched");
@@ -586,23 +626,24 @@ impl SessionManager {
 
 		tracing::info!("Launching session (starting compositor and app).");
 		let launched = tokio::select! {
-			launched = session.launch() => launched,
+			launched = launching.launch() => launched,
 			_ = stop.wait_shutdown_triggered() => Err(()),
 		};
 		let mut guard = self.inner.lock().await;
 		match (launched, guard.session(number)) {
-			(Ok(session), Some(current)) => {
-				current.state = SessionState::Launched {
-					session: Box::new(session),
-					announced: None,
-				};
+			(Ok(state), Some(current)) => {
+				current.state = state;
 				tracing::info!("Session launched successfully, waiting for RTSP ANNOUNCE.");
 				Ok(())
 			},
 			// It was stopped while it launched.
 			(launched, None) => {
 				drop(guard);
-				drop(launched);
+				match launched {
+					Ok(SessionState::Launched { session, .. }) => drop(session),
+					Ok(SessionState::DesktopLaunched { session, .. }) => drop(session),
+					_ => {},
+				}
 				tracing::info!("The session stopped while it launched.");
 				Err(())
 			},
@@ -627,15 +668,27 @@ impl SessionManager {
 			tracing::warn!("StartSession rejected: no active session");
 			return Err(());
 		};
-		let (session, (video, audio)) = match std::mem::replace(&mut current.state, SessionState::Changing) {
+		let (launching, (video, audio)) = match std::mem::replace(&mut current.state, SessionState::Changing) {
 			SessionState::Launched {
 				session,
 				announced: Some(streams),
-			} => (session, *streams),
+			} => (desktop_session::StartingState::Regular(session), *streams),
+			SessionState::DesktopLaunched {
+				session,
+				announced: Some(streams),
+			} => (desktop_session::StartingState::Desktop(session), *streams),
 			SessionState::Active(mut active) => {
 				let played = active.play(&current.keys_tx, &current.stop);
 				current.state = SessionState::Active(active);
 				return played;
+			},
+			SessionState::DesktopActive(active) => {
+				active.reset_video_stream();
+				current.state = SessionState::DesktopActive(active);
+				tracing::info!(
+					"Resuming active session: resetting video frame counter and treating PLAY as no-op."
+				);
+				return Ok(());
 			},
 			state => {
 				current.state = state;
@@ -647,12 +700,12 @@ impl SessionManager {
 		};
 
 		tracing::info!("Starting session streams.");
-		let started = session
+		let started = launching
 			.start(&inner.settings, video, audio, current.stop.clone(), inner.usb.clone())
 			.await;
 		match started {
 			Ok(active) => {
-				current.state = SessionState::Active(Box::new(active));
+				current.state = active.into_state();
 				Ok(())
 			},
 			Err(()) => {

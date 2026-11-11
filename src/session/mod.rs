@@ -24,6 +24,7 @@ use crate::session::stream::control::guests::{GuestLink, GuestLinks};
 use crate::session::stream::control::input::pad_sound::PadSoundConfig;
 use crate::session::stream::control::{InputHandler, KeepAlive};
 use crate::session::stream::video::ClientRole;
+use crate::session::stream::video::FrameSource;
 use crate::session::stream::video::StatsSender;
 use crate::session::stream::video::VideoPort;
 use crate::session::stream::video::VideoStream;
@@ -45,6 +46,8 @@ pub(crate) mod accessibility;
 pub mod application;
 pub mod browser;
 pub mod compositor;
+pub mod desktop;
+pub mod desktop_session;
 mod current;
 pub(crate) mod guest_list;
 pub(crate) mod handshake;
@@ -152,6 +155,9 @@ pub struct SessionContext {
 
 	/// The protocol extensions the client asked for at launch.
 	pub extensions: crate::extensions::LaunchExtensions,
+
+	/// Whether this is a desktop (screen capture) session.
+	pub desktop: bool,
 }
 
 /// Initialized session state — components created, compositor and app not yet started.
@@ -221,7 +227,7 @@ impl InitializedSession {
 		let video_stream = VideoStream::new(
 			video_config.clone(),
 			address.clone(),
-			handles.frames,
+			FrameSource::Game(handles.frames),
 			gpu,
 			hdr_metadata_tx,
 			stop.clone(),
@@ -242,7 +248,7 @@ impl InitializedSession {
 		let control_stream = ControlStream::new(
 			control_config,
 			address,
-			handles.input,
+			stream::control::input::ControlInputSink::Game(handles.input),
 			device_tag,
 			input_permissions,
 			stop.clone(),
@@ -417,7 +423,7 @@ impl LaunchedSession {
 			controls.keepalive.clone(),
 			controls.kick_gamestream.clone(),
 			controls.guests.clone(),
-			controls.quick_suspend.clone(),
+			Some(controls.quick_suspend.clone()),
 			dvr,
 		);
 

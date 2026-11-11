@@ -80,6 +80,7 @@ impl BrowserStreamRequest {
 			hdr: self.hdr,
 			gamepads: 0,
 			extensions: Default::default(),
+			desktop: false,
 		}
 	}
 

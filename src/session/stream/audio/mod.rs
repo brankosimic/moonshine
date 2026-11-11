@@ -61,6 +61,7 @@ const RTP_HEADER_SIZE: usize = 12;
 /// The RTP payload type of Opus (and PCM) data packets; FEC packets have another type.
 const OPUS_PAYLOAD_TYPE: u8 = 97;
 
+mod desktop_capture;
 mod encoder;
 pub(crate) mod headphones;
 mod log;
@@ -453,6 +454,9 @@ pub struct AudioStreamContext {
 	pub audio_config: AudioConfig,
 	/// Whether the client has enabled audio encryption.
 	pub encrypt_audio: bool,
+	/// Desktop streaming: capture the system audio instead of the private
+	/// PulseAudio/pipewire server (which has no clients in a desktop session).
+	pub desktop: bool,
 	/// Whether the client's microphone packets use single PKCS#7 framing (`x-rl-mic.framing:1`).
 	pub microphone_single_framing: bool,
 	/// The codec the client picked (`x-rl-audio.codec`).
@@ -684,18 +688,31 @@ impl AudioStream {
 		let (frame_tx, frame_rx) = crossbeam_channel::bounded(3);
 		let (frame_recycle_tx, frame_recycle_rx) = crossbeam_channel::bounded(3);
 
-		// Start the audio server's clock immediately (no gating — it just mixes audio, no network
-		// impact).
-		self.pipewire
-			.run(
-				capture,
+		if context.desktop {
+			// Desktop sessions have no application pointed at the private
+			// server; capture the system audio instead. The private socket
+			// stays bound (harmless) but serves no frames.
+			desktop_capture::DesktopAudioCapture::spawn(
+				context.audio_config.channels as u8,
 				context.packet_duration_ms,
 				frame_tx,
 				frame_recycle_rx,
-				port.tee.clone(),
-				microphone,
-			)
-			.map_err(|e| tracing::error!("Failed to start the session's PipeWire clock: {e}"))?;
+				self.stop.clone(),
+			)?;
+		} else {
+			// Start the audio server's clock immediately (no gating — it just mixes audio, no
+			// network impact).
+			self.pipewire
+				.run(
+					capture,
+					context.packet_duration_ms,
+					frame_tx,
+					frame_recycle_rx,
+					port.tee.clone(),
+					microphone,
+				)
+				.map_err(|e| tracing::error!("Failed to start the session's PipeWire clock: {e}"))?;
+		}
 
 		// Spawn audio encoder — gated behind start.
 		AudioEncoder::spawn(

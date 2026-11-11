@@ -43,9 +43,12 @@ use self::launch_request::{LaunchRequest, ResumeRequest};
 use self::pairing::handle_pair_request;
 use self::routes::{Access, Route};
 
+use super::session::stream::DesktopMode;
+use super::session::stream::audio::AudioChannels;
 use crate::session::guest_list::{self, Answer, refusal};
 use crate::session::handshake::GUEST_HANDSHAKE;
 use crate::session::manager::{GuestChoices, Join};
+use crate::desktop_streaming;
 
 mod bandwidth_probe;
 mod pace_probe;
@@ -128,6 +131,7 @@ pub struct Webserver {
 	webserver_config: WebserverConfig,
 	pairing_enabled: Arc<AtomicBool>,
 	application_manager: ApplicationManager,
+	desktop_mode: DesktopMode,
 	unique_id: String,
 	client_manager: ClientManager,
 	session_manager: SessionManager,
@@ -172,6 +176,7 @@ impl Webserver {
 		rtsp_port: u16,
 		webserver_config: WebserverConfig,
 		application_manager: ApplicationManager,
+		desktop_mode: DesktopMode,
 		supported_codecs: u32,
 		hdr_supported: bool,
 		unique_id: String,
@@ -191,6 +196,7 @@ impl Webserver {
 			pairing_enabled: Arc::new(AtomicBool::new(webserver_config.enable_pairing)),
 			webserver_config,
 			application_manager,
+			desktop_mode,
 			unique_id,
 			client_manager,
 			session_manager,
@@ -513,7 +519,7 @@ impl Webserver {
 			Route::Files => return Ok(self.serve_files(request, device).await),
 			Route::ServerInfo => self.server_info(local_address, mac_address, https, device).await,
 			Route::AppList => self.app_list().await,
-			Route::AppAsset => self.app_asset(params),
+			Route::AppAsset => self.app_asset(params).await,
 			Route::Pair => {
 				handle_pair_request(
 					request,
@@ -715,12 +721,34 @@ impl Webserver {
 		self.cancel().await
 	}
 
+	async fn visible_applications(&self) -> Vec<crate::session::application::ApplicationConfig> {
+		let mut applications = self.application_manager.applications();
+		if !applications.iter().any(|a| a.desktop) && desktop_streaming::desktop_exposed(self.desktop_mode).await {
+			applications.push(desktop_streaming::desktop_application());
+		}
+		applications
+	}
+
+	async fn application_by_id(&self, application_id: i32) -> Option<crate::session::application::ApplicationConfig> {
+		if let Some(application) = self.application_manager.find(application_id) {
+			return Some(application);
+		}
+		let applications = self.application_manager.applications();
+		if !applications.iter().any(|a| a.desktop) && desktop_streaming::desktop_exposed(self.desktop_mode).await {
+			let desktop = desktop_streaming::desktop_application();
+			if desktop.id() == application_id {
+				return Some(desktop);
+			}
+		}
+		None
+	}
+
 	async fn app_list(&self) -> Response<Full<Bytes>> {
 		// Rescan so newly installed games show up without restarting moonshine.
 		self.application_manager.refresh().await;
 
 		let mut response = "<root status_code=\"200\">".to_string();
-		for application in self.application_manager.applications().iter() {
+		for application in self.visible_applications().await.iter() {
 			response += "<App>";
 
 			let hdr_supported = u8::from(self.hdr_supported);
@@ -741,7 +769,7 @@ impl Webserver {
 		response
 	}
 
-	fn app_asset(&self, mut params: HashMap<String, String>) -> Response<Full<Bytes>> {
+	async fn app_asset(&self, mut params: HashMap<String, String>) -> Response<Full<Bytes>> {
 		let application_id = match params.remove("appid") {
 			Some(application_id) => application_id,
 			None => {
@@ -759,7 +787,7 @@ impl Webserver {
 			},
 		};
 
-		let application = match self.application_manager.find(application_id) {
+		let application = match self.application_by_id(application_id).await {
 			Some(application) => application,
 			None => {
 				let message = format!("Couldn't find application with ID {}.", application_id - 1);
@@ -1175,7 +1203,7 @@ impl Webserver {
 			request.extensions.headphone_surround = true;
 		}
 
-		let application = match self.application_manager.find(application_id) {
+		let application = match self.application_by_id(application_id).await {
 			Some(application) => application,
 			None => {
 				let message = format!("Couldn't find application with ID {}.", application_id - 1);
@@ -1214,6 +1242,7 @@ impl Webserver {
 		}
 
 		let mut application = application;
+		let desktop = application.desktop;
 		if application.profile.is_none()
 			&& let Some(profile) = self.steam_profile(&application, &peer_cert_fingerprint)
 		{
@@ -1243,6 +1272,7 @@ impl Webserver {
 				hdr: request.hdr && limits.hdr,
 				gamepads,
 				extensions: request.extensions,
+				desktop,
 			})
 			.await;
 

@@ -60,7 +60,7 @@ impl EncodedFrames {
 	}
 
 	/// Hand a submitted frame to the consumer. False when the consumer is gone.
-	fn send(&self, context: FrameContext, packet: super::PendingPacket) -> bool {
+	pub(super) fn send(&self, context: FrameContext, packet: super::PendingPacket) -> bool {
 		self.in_flight.fetch_add(1, Ordering::Relaxed);
 		self.messages
 			.blocking_send(ConsumerMessage::Frame(context, packet))

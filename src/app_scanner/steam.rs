@@ -175,6 +175,7 @@ fn steam_application(
 		stdout: config.stdout.clone(),
 		stderr: config.stderr.clone(),
 		launch_timeout_secs: config.launch_timeout_secs,
+		desktop: false,
 		env: config.env.clone(),
 		// Steam launches these, so Steam's focus contract applies.
 		steam_integration: true,

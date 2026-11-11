@@ -4,10 +4,14 @@
 //! and packetization for network transmission.
 
 mod content_rate;
+mod desktop_frame;
 mod dmabuf;
+mod dmabuf_diag;
 mod encode_loop;
 mod encoder;
 mod fence;
+mod gpu_copy;
+mod gpu_scaler;
 mod hdr_dynamic;
 mod hdr_sei;
 mod light;
@@ -25,7 +29,9 @@ use super::frame_hub::FrameHub;
 use crate::extensions::HdrFormat;
 use crate::gpu::GpuContext;
 use crate::session::SessionKeysReceiver;
-use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState};
+use crate::session::compositor::CompositorFrames;
+use crate::session::compositor::frame::{FrameColorSpace, HdrMetadata, HdrModeState, color_space, hdr_metadata};
+use crate::session::desktop::frame::ExportedFrame;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::StartWaiter;
 
@@ -34,6 +40,8 @@ use crate::session::stream::video::gf16;
 use crate::session::stream::video::host_timing::Encoded;
 use crate::session::stream::video::live::LiveVideo;
 use crate::session::stream::video::packetizer::{self, FrameType, NV_VIDEO_PACKET_SIZE, Packetizer};
+
+use desktop_frame::{DesktopFrameHandler, DesktopFrameResult, InvalidationCoalescer};
 use crate::session::stream::video::pyrowave_records;
 use crate::session::stream::video::rate::{Shape, StreamChange};
 use crate::session::stream::video::shard_batch::ShardBatch;
@@ -72,6 +80,19 @@ use pixelforge::{
 /// socket and the kernel below it still hold isn't counted here; the socket's
 /// share is bounded by its send buffer (see `VideoStreamConfig::send_buffer_size`).
 pub(super) const MAX_FRAMES_IN_FLIGHT: usize = 3;
+
+/// Desktop sessions use a slightly deeper in-flight window: the portal capture
+/// is event-driven and can burst, so a little more slack keeps the stream fed
+/// without adding meaningful latency.
+const DESKTOP_MAX_FRAMES_IN_FLIGHT: usize = 4;
+
+/// Where the pipeline's frames come from.
+pub(crate) enum FrameSource {
+	/// Ferriscope-composited game frames.
+	Game(CompositorFrames),
+	/// Portal-captured desktop frames.
+	Desktop(std::sync::mpsc::Receiver<ExportedFrame>),
+}
 
 /// Map a DRM fourcc format code to the corresponding pixelforge RgbFormat
 /// and Vulkan import format.
@@ -738,7 +759,7 @@ async fn run_packet_consumer(
 impl VideoPipeline {
 	#[allow(clippy::too_many_arguments)]
 	pub fn new(
-		frames: FrameHub,
+		frames: crate::session::stream::video::StreamFrames,
 		gpu: GpuContext,
 		config: VideoStreamConfig,
 		context: VideoStreamContext,
@@ -825,7 +846,7 @@ impl VideoPipelineInner {
 	fn run(
 		self,
 		runtime: tokio::runtime::Handle,
-		frames: FrameHub,
+		frames: crate::session::stream::video::StreamFrames,
 		packet_tx: mpsc::Sender<PacketBatch>,
 		idr_tx: broadcast::Sender<()>,
 		idr_frame_request_rx: broadcast::Receiver<()>,
@@ -878,8 +899,22 @@ impl VideoPipelineInner {
 			changes: rate_rx,
 		};
 		let (consumer, encoded) = self.spawn_consumer(&runtime, packet_tx, idr_tx, stats_tx, sink);
-		let result = EncodeLoop::new(&self, context, encoder, requests, encoded, hdr_metadata_tx)
-			.run(frames, &stop_session_manager);
+		let result = match frames {
+			crate::session::stream::video::StreamFrames::Game(frames) => {
+				EncodeLoop::new(&self, context, encoder, requests, encoded, hdr_metadata_tx)
+					.run(frames, &stop_session_manager)
+			},
+			crate::session::stream::video::StreamFrames::Desktop(frame_rx) => self.run_desktop_encoding_loop(
+				runtime.clone(),
+				frame_rx,
+				context,
+				encoder,
+				requests,
+				encoded,
+				hdr_metadata_tx,
+				&stop_session_manager,
+			),
+		};
 		// The loop dropped its end: wait until the consumer sent the packets that remain. This
 		// runs on a plain OS thread outside the runtime, so block on the task handle.
 		if result.is_ok()
@@ -940,6 +975,313 @@ impl VideoPipelineInner {
 			if self.scale_from.is_some() { "guest" } else { "owner" },
 		));
 		(consumer, encoded)
+	}
+
+
+	#[allow(clippy::too_many_arguments)]
+	fn run_desktop_encoding_loop(
+		&self,
+		runtime: tokio::runtime::Handle,
+		frame_rx: std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<ExportedFrame>>>,
+		mut context: VideoContext,
+		mut encoder: StreamEncoder,
+		mut requests: Requests,
+		encoded: EncodedFrames,
+		hdr_metadata_tx: watch::Sender<HdrModeState>,
+		stop_session_manager: &ShutdownManager<SessionShutdownReason>,
+	) -> Result<(), String> {
+		let ctx = &self.context;
+		let max_in_flight = DESKTOP_MAX_FRAMES_IN_FLIGHT;
+		let mut last_drop_warn: Option<std::time::Instant> = None;
+		let mut last_stale_warn: Option<std::time::Instant> = None;
+		let frame_interval = std::time::Duration::from_secs_f64(1.0 / ctx.fps.max(1) as f64);
+		let mut last_frame_time = std::time::Instant::now();
+		let idr_period = std::time::Duration::from_secs(10);
+		let mut last_idr_time = std::time::Instant::now();
+		let mut desktop_handler: Option<DesktopFrameHandler> = None;
+		let mut has_encoded = false;
+		let mut submitted_count: u64 = 0;
+		let mut frame_number_base: u64 = 0;
+		let mut invalidation_coalescer = InvalidationCoalescer::new();
+		let mut last_hdr_state = HdrModeState {
+			enabled: ctx.dynamic_range == VideoDynamicRange::Hdr,
+			metadata: None,
+		};
+
+		while !stop_session_manager.is_shutdown_triggered() {
+			let mut pending_idr = false;
+			let mut pending_reset = None;
+			loop {
+				match requests.resets.try_recv() {
+					Ok(epoch) => pending_reset = Some(epoch),
+					Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+					Err(_) => break,
+				}
+			}
+			if let Some(epoch) = pending_reset {
+				tracing::info!("Resetting video frame counter for resumed client and forcing IDR.");
+				let _ = encoded.messages.blocking_send(ConsumerMessage::ResetCounters(epoch));
+				frame_number_base = submitted_count;
+				encoder.request_idr();
+				pending_idr = true;
+			}
+			loop {
+				match requests.key_frames.try_recv() {
+					Ok(()) => {
+						tracing::debug!("IDR frame requested");
+						encoder.request_idr();
+						pending_idr = true;
+					},
+					Err(broadcast::error::TryRecvError::Lagged(n)) => {
+						tracing::debug!("IDR frame channel lagged by {n} messages.");
+						encoder.request_idr();
+						pending_idr = true;
+					},
+					Err(_) => break,
+				}
+			}
+			let mut invalidation_first: Option<u64> = None;
+			let mut saw_invalidation = false;
+			loop {
+				match requests.references.try_recv() {
+					Ok(ReferenceRequest::Invalidate { first, .. }) => {
+						let first_display_order = frame_number_base + (first.max(1) as u64 - 1);
+						saw_invalidation = true;
+						invalidation_first = Some(
+							invalidation_first.map_or(first_display_order, |e: u64| e.min(first_display_order)),
+						);
+					},
+					Ok(ReferenceRequest::Acknowledge(_)) => {},
+					Err(broadcast::error::TryRecvError::Lagged(n)) => {
+						tracing::debug!("Invalidation channel lagged by {n} messages; forcing IDR.");
+						saw_invalidation = true;
+					},
+					Err(_) => break,
+				}
+			}
+			if saw_invalidation && invalidation_coalescer.should_honor(invalidation_first) {
+				if let Some(first_display_order) = invalidation_first {
+					encoder.invalidate_reference_frames(first_display_order);
+				}
+				encoder.request_idr();
+				pending_idr = true;
+				last_idr_time = std::time::Instant::now();
+			}
+			while let Ok(change) = requests.changes.try_recv() {
+				match change {
+					StreamChange::Plan { encoder_bps } => {
+						let _ = encoder.set_bitrate(encoder_bps);
+					},
+					StreamChange::Rate {
+						request,
+						bitrate,
+						stream_kbps,
+						reply,
+					} => {
+						let (outcome, bitrate_kbps) = match bitrate {
+							None => (crate::session::stream::video::rate::Outcome::UNCHANGED, stream_kbps),
+							Some(answer) if encoder.set_bitrate(answer.plan.encoder_bps).is_ok() => {
+								(answer.outcome, answer.kbps)
+							},
+							Some(_) => (
+								crate::session::stream::video::rate::Outcome::new(
+									crate::session::stream::video::rate::Status::Refused,
+									crate::session::stream::video::rate::Reason::EncoderFailed,
+								),
+								stream_kbps,
+							),
+						};
+						let _ = reply.send(crate::session::stream::video::rate::RateResult {
+							bitrate_kbps,
+							fps_millihz: request.fps_millihz,
+							bitrate: outcome,
+							rate: crate::session::stream::video::rate::Outcome::UNCHANGED,
+						});
+					},
+					_ => {},
+				}
+			}
+			if last_idr_time.elapsed() >= idr_period && has_encoded {
+				encoder.request_idr();
+				pending_idr = true;
+				last_idr_time = std::time::Instant::now();
+			}
+			let received_frame = match frame_rx.lock().unwrap_or_else(|e| e.into_inner()).recv_timeout(frame_interval) {
+				Ok(frame) => Some(frame),
+				Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+					if pending_idr && has_encoded {
+						tracing::debug!("Re-encoding last frame for IDR request (no re-import)");
+						let now = std::time::Instant::now();
+						match encoder.repeat() {
+							Ok(pending) => {
+								let submitted_at = std::time::Instant::now();
+								let frame_context = FrameContext {
+									created_at: now,
+									sequence: None,
+									channel_wait: std::time::Duration::ZERO,
+									import: std::time::Duration::ZERO,
+									convert: std::time::Duration::ZERO,
+									submit: submitted_at.duration_since(now),
+									submitted_at,
+									inject_hdr: injects_hdr(&encoder),
+									hdr_metadata: last_hdr_state.metadata,
+									content: None,
+								};
+								submitted_count += 1;
+								encoded.send(frame_context, pending);
+							},
+							Err(PixelForgeError::DeviceLost) => {
+								return Err("Failed to re-encode frame for IDR request: the GPU was lost".to_string());
+							},
+							Err(e) => tracing::warn!("Failed to re-encode frame for IDR request: {e}"),
+						}
+					}
+					if !pending_idr && last_frame_time.elapsed() > std::time::Duration::from_secs(5) {
+						tracing::warn!("No frames received for 5 seconds");
+						last_frame_time = std::time::Instant::now();
+					}
+					None
+				},
+				Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+					tracing::debug!("Desktop capture channel disconnected - capture stopped");
+					let _ = stop_session_manager.trigger_shutdown(SessionShutdownReason::DesktopStreamStopped);
+					break;
+				},
+			};
+			if let Some(mut frame) = received_frame {
+				if encoded.in_flight.load(Ordering::Relaxed) >= max_in_flight {
+					if last_drop_warn.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+						tracing::warn!(
+							"Video encode backpressure: packet consumer is behind; dropping captured frames before encode to stay realtime."
+						);
+						last_drop_warn = Some(std::time::Instant::now());
+					}
+					frame.mark_consumed();
+					continue;
+				}
+				let staleness_budget = frame_interval * 2;
+				while std::time::Instant::now().duration_since(frame.created_at) > staleness_budget {
+					match frame_rx.lock().unwrap_or_else(|e| e.into_inner()).try_recv() {
+						Ok(fresh) => {
+							if last_stale_warn.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1)) {
+								tracing::warn!(
+									"Desktop frame {} ms old; skipping to newest to stay realtime.",
+									std::time::Instant::now().duration_since(frame.created_at).as_millis()
+								);
+								last_stale_warn = Some(std::time::Instant::now());
+							}
+							frame.mark_consumed();
+							frame = fresh;
+						},
+						Err(_) => break,
+					}
+				}
+				let t1_received = std::time::Instant::now();
+				let fourcc = frame.format;
+				let captured_at = frame.created_at;
+				tracing::trace!(
+					"Received desktop frame: format=0x{fourcc:08X}, modifier={:#x}, {}x{}, planes={}",
+					frame.modifier,
+					frame.width,
+					frame.height,
+					frame.planes.len()
+				);
+				let handler = match &mut desktop_handler {
+					Some(h) => h,
+					None => {
+						desktop_handler = Some(DesktopFrameHandler::new(context.clone(), ctx.width, ctx.height));
+						desktop_handler.as_mut().unwrap()
+					},
+				};
+				let frame_result = handler.handle_frame(&frame, fourcc);
+				let (source, frame_input_format) = match frame_result {
+					DesktopFrameResult::Ready { source, input_format } => (source, input_format),
+					DesktopFrameResult::Dropped => {
+						frame.mark_consumed();
+						continue;
+					},
+					DesktopFrameResult::Fatal(e) => return Err(e),
+				};
+				let t2_imported = std::time::Instant::now();
+				let (frame_source, stream_color) = match ctx.dynamic_range {
+					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range),
+					VideoDynamicRange::Hdr => {
+						frame_colors(frame.color_space, ctx.hdr_format, ctx.full_range, always_hdr(ctx))
+					},
+				};
+				let was_hdr = is_hdr(&encoder);
+				encoder
+					.reconfigure(
+						Source::Rgb(RgbSource::new(frame_input_format, frame_source)),
+						stream_color,
+					)
+					.map_err(|e| format!("Failed to reconfigure the encoder for the frame: {e}"))?;
+				if is_hdr(&encoder) != was_hdr {
+					tracing::debug!(
+						"Switched encoder to {stream_color:?} for a {frame_input_format:?} {frame_source:?} desktop frame (conversion {:?})",
+						encoder.conversion()
+					);
+				}
+				let frame_hdr_metadata = frame.hdr_metadata;
+				if ctx.dynamic_range == VideoDynamicRange::Hdr {
+					let new_state = HdrModeState {
+						enabled: is_hdr(&encoder),
+						metadata: frame_hdr_metadata,
+					};
+					if new_state != last_hdr_state {
+						last_hdr_state = new_state.clone();
+						let _ = hdr_metadata_tx.send(new_state);
+					}
+				}
+				let t3_converted = std::time::Instant::now();
+				let encode_result = encoder.submit(pixelforge::Frame::image(source.source()));
+				let t4_encoded = std::time::Instant::now();
+				match encode_result {
+					Ok(pending) => {
+						let frame_context = FrameContext {
+							created_at: captured_at,
+							sequence: None,
+							channel_wait: t1_received.duration_since(captured_at),
+							import: t2_imported.duration_since(t1_received),
+							convert: t3_converted.duration_since(t2_imported),
+							submit: t4_encoded.duration_since(t3_converted),
+							submitted_at: t4_encoded,
+							inject_hdr: injects_hdr(&encoder),
+							hdr_metadata: last_hdr_state.metadata,
+							content: Some(frame.color_space),
+						};
+						submitted_count += 1;
+						let consumer_gone = !encoded.send(frame_context, pending);
+						if let Err(e) = source.source().wait_released() {
+							tracing::warn!("Failed to wait for the encoder to read a desktop frame: {e}");
+						}
+						drop(source);
+						frame.mark_consumed();
+						drop(frame);
+						if consumer_gone {
+							tracing::debug!("Packet consumer gone; stopping encoding loop.");
+							break;
+						}
+					},
+					Err(PixelForgeError::DeviceLost) => {
+						return Err("Failed to encode frame: the GPU was lost".to_string());
+					},
+					Err(e) => {
+						tracing::warn!("Failed to encode frame: {e}");
+						frame.mark_consumed();
+					},
+				}
+				if !pending_idr {
+					last_frame_time = std::time::Instant::now();
+				}
+				has_encoded = true;
+			}
+		}
+		if let Err(e) = encoder.flush() {
+			tracing::warn!("Failed to flush encoder: {e}");
+		}
+		let _ = runtime;
+		Ok(())
 	}
 
 	fn create_encoder(&self) -> Result<(VideoContext, StreamEncoder), String> {

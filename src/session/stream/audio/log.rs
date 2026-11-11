@@ -15,6 +15,7 @@ pub(crate) fn stream_start(ctx: &AudioStreamContext) {
 		codec,
 		redundancy,
 		dvr: _,
+		desktop: _,
 	} = ctx;
 	if let AudioCodec::Pcm(_) = codec {
 		tracing::info!(

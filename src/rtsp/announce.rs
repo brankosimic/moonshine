@@ -181,6 +181,7 @@ impl Announce {
 			codec: self.audio.codec,
 			redundancy: false,
 			dvr: None,
+			desktop: false,
 		};
 		audio.redundancy = self.audio.redundancy && audio.repeats_fit(bitrate_kbps as u32);
 
@@ -226,6 +227,7 @@ impl Announce {
 				.and_then(|extensions| extensions.hdr_calibration.as_ref())
 				.map(|calibration| calibration.display_luminance()),
 			dvr: None,
+			desktop_mode: false,
 		};
 		let streams = Streams {
 			video,

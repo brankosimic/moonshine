@@ -7,7 +7,6 @@ use tokio::sync::{broadcast, mpsc, watch};
 
 use crate::gpu::GpuContext;
 use crate::session::SessionKeysReceiver;
-use crate::session::compositor::CompositorFrames;
 use crate::session::compositor::frame::HdrModeState;
 use crate::session::manager::SessionShutdownReason;
 use crate::session::stream::ping_routes::{ClientAddress, PingRoutes, Port, Routed};
@@ -37,6 +36,14 @@ mod shard_batch;
 pub use crate::session::compositor::frame::FrameColorSpace;
 use gso_socket::UdpGsoSocket;
 use live::LiveVideo;
+pub(crate) use pipeline::FrameSource;
+
+/// The session's frames, from the compositor or from desktop capture.
+#[derive(Clone)]
+pub(crate) enum StreamFrames {
+	Game(FrameHub),
+	Desktop(std::sync::Arc<std::sync::Mutex<std::sync::mpsc::Receiver<crate::session::desktop::frame::ExportedFrame>>>),
+}
 pub(crate) use pipeline::KcmpProbe;
 use pipeline::{BatchPayload, MAX_FRAMES_IN_FLIGHT, PacketBatch, VideoPipeline};
 
@@ -561,6 +568,9 @@ pub struct VideoStreamContext {
 	/// Whether the client has enabled video encryption.
 	pub encrypt_video: bool,
 
+	/// Whether this is a desktop (portal capture) session.
+	pub desktop_mode: bool,
+
 	/// The bitrate the client launched with, in kb/s: the unit of its bitrate changes.
 	pub launch_bitrate_kbps: u32,
 
@@ -833,7 +843,7 @@ impl VideoStreamHandle {
 
 pub(crate) struct VideoStream {
 	socket: Arc<UdpGsoSocket>,
-	frames: FrameHub,
+	frames: StreamFrames,
 	gpu: GpuContext,
 	hdr_metadata_tx: watch::Sender<HdrModeState>,
 	stats_tx: StatsSender,
@@ -843,7 +853,7 @@ impl VideoStream {
 	pub async fn new(
 		config: VideoStreamConfig,
 		address: String,
-		frames: CompositorFrames,
+		frames: FrameSource,
 		gpu: GpuContext,
 		hdr_metadata_tx: watch::Sender<HdrModeState>,
 		_stop: ShutdownManager<SessionShutdownReason>,
@@ -860,9 +870,13 @@ impl VideoStream {
 				.map_err(|e| tracing::warn!("Failed to get local address associated with video socket: {e}"))?
 		);
 
+		let frames = match frames {
+			FrameSource::Game(frames) => StreamFrames::Game(FrameHub::new(frames)),
+			FrameSource::Desktop(rx) => StreamFrames::Desktop(Arc::new(std::sync::Mutex::new(rx))),
+		};
 		Ok(Self {
 			socket: Arc::new(socket),
-			frames: FrameHub::new(frames),
+			frames,
 			gpu,
 			hdr_metadata_tx,
 			stats_tx,
@@ -921,7 +935,7 @@ impl VideoStream {
 pub(crate) struct VideoPort {
 	socket: Arc<UdpGsoSocket>,
 	routes: PingRoutes,
-	frames: FrameHub,
+	frames: StreamFrames,
 	gpu: GpuContext,
 	config: VideoStreamConfig,
 }
@@ -964,7 +978,7 @@ impl VideoPort {
 			// them yet.
 			ClientRole::Guest { capture, frames: own } => {
 				if let Some(own) = own {
-					frames = own;
+					frames = StreamFrames::Game(own);
 				}
 				let (hdr_metadata_tx, hdr_metadata_rx) =
 					watch::channel(HdrModeState::new(context.dynamic_range == VideoDynamicRange::Hdr));
