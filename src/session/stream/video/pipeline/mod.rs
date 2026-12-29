@@ -1204,9 +1204,9 @@ impl VideoPipelineInner {
 				};
 				let t2_imported = std::time::Instant::now();
 				let (frame_source, stream_color) = match ctx.dynamic_range {
-					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range),
+					VideoDynamicRange::Sdr => session_colors(ctx.dynamic_range, ctx.hdr_format, ctx.full_range, ctx.rec601),
 					VideoDynamicRange::Hdr => {
-						frame_colors(frame.color_space, ctx.hdr_format, ctx.full_range, always_hdr(ctx))
+						frame_colors(frame.color_space, ctx.hdr_format, ctx.full_range, ctx.rec601, always_hdr(ctx))
 					},
 				};
 				let was_hdr = is_hdr(&encoder);
