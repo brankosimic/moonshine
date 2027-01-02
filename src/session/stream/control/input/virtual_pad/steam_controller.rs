@@ -64,6 +64,7 @@ const LEFT_TOUCHPAD_TOUCH: u32 = 0x0200_0000;
 const RIGHT_TOUCHPAD_TOUCH: u32 = 0x0020_0000;
 const RIGHT_TOUCHPAD_CLICK: u32 = 0x0040_0000;
 const RIGHT_TRIGGER_CLICK: u32 = 0x0080_0000;
+const LEFT_TOUCHPAD_CLICK: u32 = 0x0400_0000;
 const LEFT_TRIGGER_CLICK: u32 = 0x0800_0000;
 
 /// Moonlight's buttons and the pad's. Moonlight's Back and Start are the pad's left and right
@@ -87,6 +88,7 @@ const BUTTON_MAP: &[(u32, u32)] = &[
 	(buttons::LEFT, BUTTON_DPAD_LEFT),
 	(buttons::RIGHT, BUTTON_DPAD_RIGHT),
 	(buttons::TOUCHPAD, RIGHT_TOUCHPAD_CLICK),
+	(buttons::LEFT_PAD_CLICK, LEFT_TOUCHPAD_CLICK),
 	(buttons::RIGHT_PAD_CLICK, RIGHT_TOUCHPAD_CLICK),
 	(buttons::LEFT_TRIGGER_CLICK, LEFT_TRIGGER_CLICK),
 	(buttons::RIGHT_TRIGGER_CLICK, RIGHT_TRIGGER_CLICK),
@@ -271,7 +273,8 @@ impl Profile for SteamController {
 			}
 			let x = ((touch.x - 0.5) * 65536.0).round().clamp(-32768.0, 32767.0) as i16;
 			let y = ((0.5 - touch.y) * 65536.0).round().clamp(-32768.0, 32767.0) as i16;
-			[x, y, i16::MAX]
+			let pressure = (touch.pressure * 32767.0).round() as i16;
+			[x, y, pressure]
 		};
 		if state.touch[0].active {
 			pad_buttons |= RIGHT_TOUCHPAD_TOUCH;
@@ -429,6 +432,7 @@ mod tests {
 			active: true,
 			x: 0.75,
 			y: 0.25,
+			pressure: 1.0,
 		};
 		let report = pad.input_report(&state);
 		assert_eq!(&report[2..6], &RIGHT_TOUCHPAD_TOUCH.to_le_bytes());
@@ -444,6 +448,7 @@ mod tests {
 			active: true,
 			x: 0.0,
 			y: 1.0,
+			pressure: 0.25,
 		};
 		let report = pad.input_report(&state);
 		assert_eq!(
@@ -452,7 +457,19 @@ mod tests {
 		);
 		assert_eq!(i16_at(&report, 18), -32768);
 		assert_eq!(i16_at(&report, 20), -32768);
-		assert_eq!(i16_at(&report, 22), 32767);
+		assert_eq!(i16_at(&report, 22), 8192);
+
+		// Each trackpad has its own click.
+		for (button, click) in [
+			(buttons::LEFT_PAD_CLICK, LEFT_TOUCHPAD_CLICK),
+			(buttons::RIGHT_PAD_CLICK, RIGHT_TOUCHPAD_CLICK),
+		] {
+			let state = PadState {
+				buttons: button,
+				..Default::default()
+			};
+			assert_eq!(&pad.input_report(&state)[2..6], &click.to_le_bytes());
+		}
 	}
 
 	#[test]

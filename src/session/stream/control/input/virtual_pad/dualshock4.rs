@@ -279,6 +279,7 @@ mod tests {
 					active: true,
 					x: 0.0,
 					y: 1.0,
+					pressure: 1.0,
 				},
 			],
 			battery_state: BatteryState::Discharging,

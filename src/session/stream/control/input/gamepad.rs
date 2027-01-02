@@ -304,7 +304,7 @@ pub(crate) struct GamepadTouch {
 	pointer_id: u32,
 	pub x: f32,
 	pub y: f32,
-	_pressure: f32,
+	pressure: f32,
 }
 
 impl GamepadTouch {
@@ -336,7 +336,7 @@ impl GamepadTouch {
 			pointer_id: u32::from_le_bytes(buffer[4..8].try_into().unwrap()),
 			x: f32::from_le_bytes(buffer[8..12].try_into().unwrap()).clamp(0.0, 1.0),
 			y: f32::from_le_bytes(buffer[12..16].try_into().unwrap()).clamp(0.0, 1.0),
-			_pressure: f32::from_le_bytes(buffer[16..20].try_into().unwrap()).clamp(0.0, 1.0),
+			pressure: f32::from_le_bytes(buffer[16..20].try_into().unwrap()).clamp(0.0, 1.0),
 		})
 	}
 }
@@ -571,20 +571,16 @@ impl TouchLayout {
 	}
 
 	/// The touch point and the X position for a touch, or `None` to ignore the touch.
+	///
+	/// Each of two touchpads has one finger. Its pointer ID is not always 0: some clients number
+	/// the fingers of both touchpads together.
 	fn place(self, touch: &GamepadTouch) -> Option<(usize, f32)> {
-		let finger = usize::try_from(touch.pointer_id).ok()?;
-		match self {
-			Self::Fingers => (finger < 2).then_some((finger, touch.x)),
-			Self::Halves => match touch.touchpad {
-				pad @ (0 | 1) if finger == 0 => Some((usize::from(pad), (f32::from(pad) + touch.x) / 2.0)),
-				_ => None,
-			},
-			Self::Trackpads { dual: true } => match touch.touchpad {
-				0 if finger == 0 => Some((1, touch.x)),
-				1 if finger == 0 => Some((0, touch.x)),
-				_ => None,
-			},
-			Self::Trackpads { dual: false } => (finger == 0).then_some((0, touch.x)),
+		match (self, touch.touchpad, touch.pointer_id) {
+			(Self::Fingers, _, finger @ (0 | 1)) => Some((finger as usize, touch.x)),
+			(Self::Halves, pad @ (0 | 1), _) => Some((usize::from(pad), (f32::from(pad) + touch.x) / 2.0)),
+			(Self::Trackpads { dual: true }, pad @ (0 | 1), _) => Some((usize::from(1 - pad), touch.x)),
+			(Self::Trackpads { dual: false }, _, 0) => Some((0, touch.x)),
+			_ => None,
 		}
 	}
 }
@@ -770,6 +766,7 @@ impl Gamepad {
 				active: true,
 				x,
 				y: touch.y,
+				pressure: touch.pressure,
 			};
 		});
 	}
@@ -974,10 +971,14 @@ mod tests {
 		let halves = TouchLayout::new(ProfileKind::DualSense, true);
 		assert_eq!(halves.place(&touch(0, 0, 0.5)), Some((0, 0.25)));
 		assert_eq!(halves.place(&touch(1, 0, 0.5)), Some((1, 0.75)));
+		assert_eq!(halves.place(&touch(1, 1, 0.5)), Some((1, 0.75)));
 		// A Steam Controller: the left touchpad is point 1, the right one point 0.
 		let trackpads = TouchLayout::new(ProfileKind::SteamController, true);
 		assert_eq!(trackpads.place(&touch(0, 0, 0.5)), Some((1, 0.5)));
 		assert_eq!(trackpads.place(&touch(1, 0, 0.5)), Some((0, 0.5)));
+		// Some clients (Nightjar) number the right touchpad's finger 1.
+		assert_eq!(trackpads.place(&touch(1, 1, 0.5)), Some((0, 0.5)));
+		assert_eq!(trackpads.place(&touch(2, 0, 0.5)), None);
 		// With one touchpad, it is the right trackpad.
 		let right = TouchLayout::new(ProfileKind::SteamController, false);
 		assert_eq!(right.place(&touch(0, 0, 0.5)), Some((0, 0.5)));

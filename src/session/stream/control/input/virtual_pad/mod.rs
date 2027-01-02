@@ -43,8 +43,9 @@ pub(crate) mod buttons {
 	pub const PADDLE4: u32 = 0x08_0000;
 	pub const TOUCHPAD: u32 = 0x10_0000;
 	pub const MISC: u32 = 0x20_0000;
-	/// A Steam Controller's right pad click and trigger clicks, apart from the touch and the
+	/// A Steam Controller's pad clicks and trigger clicks, apart from the touch and the
 	/// trigger's travel, from a client whose pad has them.
+	pub const LEFT_PAD_CLICK: u32 = 0x0400_0000;
 	pub const RIGHT_PAD_CLICK: u32 = 0x0800_0000;
 	pub const LEFT_TRIGGER_CLICK: u32 = 0x1000_0000;
 	pub const RIGHT_TRIGGER_CLICK: u32 = 0x2000_0000;
@@ -114,6 +115,8 @@ pub(crate) struct TouchPoint {
 	pub active: bool,
 	pub x: f32,
 	pub y: f32,
+	/// How hard the finger presses, in `0..=1`.
+	pub pressure: f32,
 }
 
 /// The state of a pad, in Moonlight's terms.

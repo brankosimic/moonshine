@@ -335,6 +335,7 @@ mod tests {
 					active: true,
 					x: 1.0,
 					y: 1.0,
+					pressure: 1.0,
 				},
 				TouchPoint::default(),
 			],
