@@ -330,7 +330,9 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext, ports: PortChe
 
 	check_uinput(&mut report);
 	check_uhid(&mut report);
-	check_vhci(&mut report);
+	if config.is_none_or(|config| config.stream.control.gamepad.usb) {
+		check_vhci(&mut report);
+	}
 	check_input_group(&mut report);
 
 	if let Some(config) = config {
@@ -1213,7 +1215,7 @@ fn check_vhci(report: &mut HealthReport) {
 		report.add_passed("vhci-hcd", "Writable".into(), start.elapsed().as_millis() as u64);
 		return;
 	}
-	const EFFECT: &str = "PlayStation, Switch and Steam controllers do not work in streams without it.";
+	const EFFECT: &str = "Without it, PlayStation, Switch and Steam controllers are no USB devices in streams: some games may miss them or their haptics.";
 	let msg = if kernel_module_loaded("vhci_hcd") {
 		format!(
 			"  Cannot write to {}/attach and detach\n  \

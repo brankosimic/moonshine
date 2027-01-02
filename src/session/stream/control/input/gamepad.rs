@@ -71,7 +71,7 @@ pub enum MotionProfile {
 }
 
 /// Configuration for gamepad input handling.
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GamepadConfig {
 	/// Configuration for the hold-to-Home button remap.
@@ -84,10 +84,13 @@ pub struct GamepadConfig {
 	/// a real Xbox pad), PlayStation pads a DualSense, Nintendo pads a Switch Pro Controller and
 	/// Steam pads a Steam Controller (Moonlight 6.2 and later report a Steam Deck's own controller as
 	/// a Steam pad, but not Steam's virtual Xbox pad, which Moonlight gets in the Deck's Game Mode).
-	///
-	/// All but the Xbox pad are wired pads. They need the kernel module `vhci-hcd`, and write access to
-	/// its files.
 	pub motion_profile: MotionProfile,
+
+	/// Make all but the Xbox pad real USB devices. This needs the kernel module `vhci-hcd`, and
+	/// write access to its files: without them, Moonshine logs a warning and uses uhid, as it always
+	/// does when this is off. Such a pad has no sound card, so no haptics that games play as sound,
+	/// and some games do not find it.
+	pub usb: bool,
 
 	/// The virtual pad the client picked for every one of its pads (`rlGamepad`), in place of
 	/// the one each pad's kind gets.
@@ -97,6 +100,18 @@ pub struct GamepadConfig {
 	/// The sound cards of the pads, in a session.
 	#[serde(skip)]
 	pub(crate) sound: Option<PadSoundConfig>,
+}
+
+impl Default for GamepadConfig {
+	fn default() -> Self {
+		Self {
+			home_button: HomeButtonConfig::default(),
+			motion_profile: MotionProfile::default(),
+			usb: true,
+			profile_override: None,
+			sound: None,
+		}
+	}
 }
 
 impl GamepadConfig {
@@ -644,28 +659,35 @@ impl Gamepad {
 				let _ = feedback_tx.blocking_send(feedback_command(id, feedback));
 			}
 		};
-		let pad = if kind.is_wired() {
-			let vhci = Vhci::new(vhci::CONTROLLER);
-			if !vhci.available() {
-				tracing::warn!(
-					profile = ?kind,
-					"The virtual gamepad needs the kernel module vhci-hcd, and write access to its files: run `moonshine healthcheck`."
-				);
-				return Err(());
-			}
-			let tag = device_tag.to_string();
+		let vhci = Vhci::new(vhci::CONTROLLER);
+		let usb = if !kind.is_wired() || !config.usb {
+			None
+		} else if !vhci.available() {
+			tracing::warn!(
+				profile = ?kind,
+				"The virtual gamepad has no USB device, so some games may miss it or its haptics. That needs the kernel module vhci-hcd, and write access to its files: run `moonshine healthcheck`."
+			);
+			None
+		} else {
+			let (tag, on_feedback) = (device_tag.to_string(), on_feedback.clone());
 			tokio::task::spawn_blocking(move || UsbPad::new(vhci, kind, &tag, mac, on_feedback))
 				.await
 				.unwrap_or_else(|e| Err(std::io::Error::other(e)))
-				.map(Pad::Usb)
-		} else {
-			// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
-			// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.
-			let name = format!("{}{}", kind.name(), crate::sandbox::NAME_SUFFIX);
-			let phys = format!("{device_tag}{number}");
-			VirtualPad::new(&name, &phys, mac, on_feedback).map(Pad::Uhid)
-		}
-		.map_err(|e| tracing::warn!(profile = ?kind, "Failed to create a gamepad: {e}"))?;
+				.map_err(|e| tracing::warn!(profile = ?kind, "Failed to create a USB gamepad, using uhid: {e}"))
+				.ok()
+		};
+		let pad = match usb {
+			Some(pad) => Pad::Usb(pad),
+			None => {
+				// The udev rule recognizes the sandbox's input nodes by this name or by the HID device's
+				// `phys`. Games show the name that SDL or Steam give the vendor and product ID instead.
+				let name = format!("{}{}", kind.name(), crate::sandbox::NAME_SUFFIX);
+				let phys = format!("{device_tag}{number}");
+				VirtualPad::new(kind, &name, &phys, mac, on_feedback)
+					.map(Pad::Uhid)
+					.map_err(|e| tracing::warn!(profile = ?kind, "Failed to create a gamepad: {e}"))?
+			},
+		};
 		// Also for a client that does not play the haptics: they become its rumble.
 		let card = sound.as_ref().and_then(|(sound, socket)| {
 			PadCard::new(socket, number, pad.sound_card(), sound.clone())
