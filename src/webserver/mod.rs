@@ -44,7 +44,6 @@ use self::pairing::handle_pair_request;
 use self::routes::{Access, Route};
 
 use super::session::stream::DesktopMode;
-use super::session::stream::audio::AudioChannels;
 use crate::session::guest_list::{self, Answer, refusal};
 use crate::session::handshake::GUEST_HANDSHAKE;
 use crate::session::manager::{GuestChoices, Join};
