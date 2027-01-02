@@ -330,7 +330,9 @@ pub fn run_healthcheck(config: Option<&Config>, gpu: &GpuContext, ports: PortChe
 
 	check_uinput(&mut report);
 	check_uhid(&mut report);
-	check_vhci(&mut report);
+	if config.is_none_or(|config| config.stream.control.gamepad.usb) {
+		check_vhci(&mut report);
+	}
 	check_input_group(&mut report);
 
 	if let Some(config) = config {

@@ -306,6 +306,15 @@ const SETTINGS: &[SettingSpec] = &[
 		]),
 		Effect::NextStream,
 	),
+	advanced(setting(
+		"usb",
+		&["stream", "control", "gamepad", "usb"],
+		INPUT,
+		"USB controllers",
+		"PlayStation, Switch and Steam controllers are USB devices, which some games and the DualSense's haptics need. Turn this off where the kernel module vhci-hcd cannot be used, such as in a container.",
+		Kind::Bool,
+		Effect::NextStream,
+	)),
 	// Deliberately read-only: whoever can open this page could otherwise turn browser streaming
 	// on themselves. Only an edit of config.toml can turn it on or off.
 	read_only(setting(

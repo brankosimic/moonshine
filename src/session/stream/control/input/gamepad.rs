@@ -71,7 +71,7 @@ pub enum MotionProfile {
 }
 
 /// Configuration for gamepad input handling.
-#[derive(Default, Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GamepadConfig {
 	/// Configuration for the hold-to-Home button remap.
@@ -84,10 +84,13 @@ pub struct GamepadConfig {
 	/// a real Xbox pad), PlayStation pads a DualSense, Nintendo pads a Switch Pro Controller and
 	/// Steam pads a Steam Controller (Moonlight 6.2 and later report a Steam Deck's own controller as
 	/// a Steam pad, but not Steam's virtual Xbox pad, which Moonlight gets in the Deck's Game Mode).
-	///
-	/// All but the Xbox pad are wired pads. They need the kernel module `vhci-hcd`, and write access to
-	/// its files. Without them, they are wired pads with no USB device, so with no sound card.
 	pub motion_profile: MotionProfile,
+
+	/// Make all but the Xbox pad real USB devices. This needs the kernel module `vhci-hcd`, and
+	/// write access to its files: without them, Moonshine logs a warning and uses uhid, as it always
+	/// does when this is off. Such a pad has no sound card, so no haptics that games play as sound,
+	/// and some games do not find it.
+	pub usb: bool,
 
 	/// The virtual pad the client picked for every one of its pads (`rlGamepad`), in place of
 	/// the one each pad's kind gets.
@@ -97,6 +100,18 @@ pub struct GamepadConfig {
 	/// The sound cards of the pads, in a session.
 	#[serde(skip)]
 	pub(crate) sound: Option<PadSoundConfig>,
+}
+
+impl Default for GamepadConfig {
+	fn default() -> Self {
+		Self {
+			home_button: HomeButtonConfig::default(),
+			motion_profile: MotionProfile::default(),
+			usb: true,
+			profile_override: None,
+			sound: None,
+		}
+	}
 }
 
 impl GamepadConfig {
@@ -649,7 +664,7 @@ impl Gamepad {
 			}
 		};
 		let vhci = Vhci::new(vhci::CONTROLLER);
-		let usb = if !kind.is_wired() {
+		let usb = if !kind.is_wired() || !config.usb {
 			None
 		} else if !vhci.available() {
 			tracing::warn!(
